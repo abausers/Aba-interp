@@ -576,7 +576,7 @@ async function llmTranslate(llm, text, src, tgt, ctx = []) {
   let out = tidy(await llm.chat(sys, prompt(text, src, tgt, ctx), max));
   if (validTr(out, tgt, text)) return out;
   if (ctx.length) { out = tidy(await llm.chat(sys, prompt(text, src, tgt, []), max)); if (validTr(out, tgt, text)) return out; }
-  throw new Error('번역 결과 검증 실패');
+  throw new Error('번역 결과 검증 실패: ' + out.slice(0, 80));
 }
 
 // ===== minutes.js =====
@@ -812,7 +812,7 @@ function trHtml(u) {
   if (u.tr) return `<div class="t">${esc(u.tr)}</div>`;
   const m = { wait: llm.ready || chromeTr ? '번역 대기…' : llmState === 'loading' ? '번역 모델 준비 중…' : '번역 대기 — 설정에서 번역 모델을 받으면 번역됩니다',
     busy: '번역 중…', fail: '번역 실패 — 눌러서 다시 번역', none: '' }[u.trState] ?? '';
-  return m ? `<div class="t wait">${m}</div>` : '';
+  return m ? `<div class="t wait">${m}</div>${u.trState === 'fail' && u.trErr ? `<div class="small">원인: ${esc(u.trErr)}</div>` : ''}` : '';
 }
 function cardHtml(u) { return `<div class="m">${metaOf(u)}</div><div class="o">${esc(u.text)}</div>${trHtml(u)}`; }
 function renderItem(u) {
@@ -878,7 +878,7 @@ async function prepareLlm(ask, confirmed = false) {
   try {
     await llm.load(cfg.llm, (p, txt) => { llmMsg = `${Math.round(p * 100)}%`; chips(); if (!recording) toast('모델 준비 중 ' + llmMsg + ' ' + (txt || '').slice(0, 40), 2500); });
     llmState = 'ready'; chips(); toast('번역·회의록 모델 준비 완료'); pump();
-  } catch (e) { llmState = 'need'; chips(); toast('모델 준비 실패: ' + e.message, 6000); }
+  } catch (e) { llmState = 'need'; llmMsg = ''; chips(); $('mcText').textContent = '모델 준비 실패: ' + e.message + ' — 다시 받기를 눌러 주세요'; toast('모델 준비 실패: ' + e.message, 8000); }
 }
 
 // ───────── 번역·실시간 요약 스케줄러 (한 번에 하나, 최신 문장 우선) ─────────
@@ -916,8 +916,8 @@ async function pump() {
 }
 async function trJob(u) {
   u.trState = 'busy'; renderItem(u);
-  try { u.tr = await llmTranslate(llm, u.text, u.lang, u.target, contextOf(u)); u.trBy = 'Qwen3'; u.trState = 'done'; }
-  catch { u.trState = 'fail'; }
+  try { u.tr = await llmTranslate(llm, u.text, u.lang, u.target, contextOf(u)); u.trBy = 'Qwen3'; u.trState = 'done'; u.trErr = ''; }
+  catch (e) { u.trState = 'fail'; u.trErr = String(e?.message || e).slice(0, 140); }
   renderItem(u); scheduleSave();
 }
 setInterval(pump, 3000);
@@ -1356,7 +1356,8 @@ function envCheck() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
   envCheck();
 })();
-if (new URLSearchParams(location.search).has('selftest')) window.__t = { onFinal, get sess() { return sess; }, get minutes() { return minutes; },
+if (new URLSearchParams(location.search).has('selftest')) window.__t = { onFinal, get llmState() { return llmState; }, get llmId() { return llm.id; },
+  testSession() { sess = { id: 't' + Date.now(), startMs: Date.now(), endMs: 0, status: 'test', items: [], gaps: [], parts: [], summary: [], minutes: null, names: {}, durationSec: 0 }; nextId = 1; renderAll(); return true; }, get sess() { return sess; }, get minutes() { return minutes; },
   fakeLlm(reply) { llm.engine = { chat: { completions: { create: async b => { await new Promise(r => setTimeout(r, 300)); return { choices: [{ message: { content: reply(b.messages[1].content) } }] }; } } } }; llm.id = 'FAKE-MLC'; llmState = 'ready'; chips(); pump(); } };   // 자체 점검용
 window.addEventListener('beforeunload', e => { if (recording) { scheduleSave(0); e.preventDefault(); e.returnValue = ''; } });
 
