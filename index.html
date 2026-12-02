@@ -536,10 +536,17 @@ function validTr(out, tgt, src) {
   if (tgt === 'ko') {
     if (/[一-鿿]/.test(out)) return false;
     const sw = new Set(src.toLowerCase().split(/[^a-z&]+/));
-    if (out.toLowerCase().split(/[^a-z&]+/).some(w => w.length > 2 && !sw.has(w))) return false;
+    if (out.toLowerCase().split(/[^a-z&]+/).filter(w => w.length > 2 && !sw.has(w)).length > 1) return false;   // 원문에 없는 영단어 2개 이상
   }
-  const [sc] = scriptOf(out);
-  return sc === tgt || (tgt === 'en' && sc === null);
+  // 전문 용어(영어)가 섞여도 목표 언어 글자가 30% 이상이면 통과(예: "sea trial의 증발률")
+  return shareOf(out, tgt) >= (tgt === 'en' ? 0.6 : 0.3);
+}
+function shareOf(t, lang) {
+  let h = 0, c = 0, l = 0;
+  for (const ch of t) { const u = ch.codePointAt(0);
+    if ((u >= 0xac00 && u <= 0xd7a3) || (u >= 0x3131 && u <= 0x318e)) h++; else if (u >= 0x4e00 && u <= 0x9fff) c++; else if (/[a-z]/i.test(ch)) l++; }
+  const tot = h + c + l; if (!tot) return 0;
+  return (lang === 'ko' ? h : lang === 'zh' ? c : l) / tot;
 }
 
 const trCache = new Map();
@@ -575,7 +582,9 @@ async function llmTranslate(llm, text, src, tgt, ctx = []) {
   const max = Math.min(400, Math.max(96, text.length * 3 + 64));
   let out = tidy(await llm.chat(sys, prompt(text, src, tgt, ctx), max));
   if (validTr(out, tgt, text)) return out;
-  if (ctx.length) { out = tidy(await llm.chat(sys, prompt(text, src, tgt, []), max)); if (validTr(out, tgt, text)) return out; }
+  if (ctx.length) { const o2 = tidy(await llm.chat(sys, prompt(text, src, tgt, []), max)); if (validTr(o2, tgt, text)) return o2; out = o2 || out; }
+  // 검사를 통과 못 해도 한자 섞임이 아니면 결과를 보여 줌(아무것도 안 보이는 것보다 나음)
+  if (out && !(tgt === 'ko' && /[\u4e00-\u9fff]/.test(out))) return { text: out, unsure: true };
   throw new Error('번역 결과 검증 실패: ' + out.slice(0, 80));
 }
 
@@ -876,7 +885,7 @@ async function prepareLlm(ask, confirmed = false) {
     `${MODEL_CHOICES[cfg.llm].label}을(를) 처음 한 번 받습니다. Wi-Fi에서 받는 것을 권장합니다. 받은 뒤에는 인터넷 없이 동작합니다.`, '받기', '나중에(번역 없이)'))) { llmState = 'need'; chips(); return; }
   llmState = 'loading'; llmMsg = ''; chips();
   try {
-    await llm.load(cfg.llm, (p, txt) => { llmMsg = `${Math.round(p * 100)}%`; chips(); if (!recording) toast('모델 준비 중 ' + llmMsg + ' ' + (txt || '').slice(0, 40), 2500); });
+    await llm.load(cfg.llm, (p, txt) => { const mb = /(\d+)\s*MB fetched/i.exec(txt || ''); llmMsg = `${Math.round(p * 100)}%` + (mb ? ` · ${mb[1]}MB 받음` : ''); chips(); if (!recording) toast('모델 준비 중 ' + llmMsg + ' ' + (txt || '').slice(0, 40), 2500); });
     llmState = 'ready'; chips(); toast('번역·회의록 모델 준비 완료'); pump();
   } catch (e) { llmState = 'need'; llmMsg = ''; chips(); $('mcText').textContent = '모델 준비 실패: ' + e.message + ' — 다시 받기를 눌러 주세요'; toast('모델 준비 실패: ' + e.message, 8000); }
 }
@@ -916,7 +925,8 @@ async function pump() {
 }
 async function trJob(u) {
   u.trState = 'busy'; renderItem(u);
-  try { u.tr = await llmTranslate(llm, u.text, u.lang, u.target, contextOf(u)); u.trBy = 'Qwen3'; u.trState = 'done'; u.trErr = ''; }
+  try { const r = await llmTranslate(llm, u.text, u.lang, u.target, contextOf(u));
+    u.tr = typeof r === 'string' ? r : r.text; u.trBy = typeof r === 'string' ? 'Qwen3' : 'Qwen3 · 확인 필요'; u.trState = 'done'; u.trErr = ''; }
   catch (e) { u.trState = 'fail'; u.trErr = String(e?.message || e).slice(0, 140); }
   renderItem(u); scheduleSave();
 }
