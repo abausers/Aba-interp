@@ -511,81 +511,120 @@ class Llm {
 }
 
 // ===== translate.js =====
-// 번역: (1) Chrome 내장 Translator API(데스크톱 Chrome, 기기 내) → 있으면 즉시 사용
-//       (2) 없으면(갤럭시 Chrome 등) 브라우저 안 Qwen3로 번역 — 출력 검증 실패 시 문맥 없이 1회 재시도
+// 번역: (1) Chrome 내장 Translator API 시도 → 실패/미지원 시 (2) 브라우저 안 WebLLM(Qwen3)으로 폴백
 const LANG_NAME = { ko: 'Korean', en: 'English', zh: 'Simplified Chinese' };
 const LANG_KO = { ko: '한국어', en: '영어', zh: '중국어' };
 
 function scriptOf(t) {
   let h = 0, c = 0, l = 0;
-  for (const ch of t) {
+  for (const ch of String(t || '')) {
     const u = ch.codePointAt(0);
     if ((u >= 0xac00 && u <= 0xd7a3) || (u >= 0x3131 && u <= 0x318e)) h++;
     else if (u >= 0x4e00 && u <= 0x9fff) c++;
     else if (/[a-z]/i.test(ch)) l++;
   }
-  const tot = h + c + l; if (!tot) return [null, 0];
+  const tot = h + c + l;
+  if (!tot) return [null, 0];
   const m = Math.max(h, c, l);
   return [m === h ? 'ko' : m === c ? 'zh' : 'en', m / tot];
 }
 
-/** v8 RefineCheck 이식: 빈 응답·장황함·문맥 번역·한자/영단어 혼입 거르기 */
-function validTr(out, tgt, src) {
-  if (!out || out.length > src.length * 4 + 60) return false;
-  if (/Previous sentences|번역:|Translation:/i.test(out)) return false;
-  if (tgt === 'ko') {
-    if (/[一-鿿]/.test(out)) return false;
-    const sw = new Set(src.toLowerCase().split(/[^a-z&]+/));
-    if (out.toLowerCase().split(/[^a-z&]+/).filter(w => w.length > 2 && !sw.has(w)).length > 1) return false;   // 원문에 없는 영단어 2개 이상
-  }
-  // 전문 용어(영어)가 섞여도 목표 언어 글자가 30% 이상이면 통과(예: "sea trial의 증발률")
-  return shareOf(out, tgt) >= (tgt === 'en' ? 0.6 : 0.3);
-}
 function shareOf(t, lang) {
   let h = 0, c = 0, l = 0;
-  for (const ch of t) { const u = ch.codePointAt(0);
-    if ((u >= 0xac00 && u <= 0xd7a3) || (u >= 0x3131 && u <= 0x318e)) h++; else if (u >= 0x4e00 && u <= 0x9fff) c++; else if (/[a-z]/i.test(ch)) l++; }
-  const tot = h + c + l; if (!tot) return 0;
+  for (const ch of String(t || '')) {
+    const u = ch.codePointAt(0);
+    if ((u >= 0xac00 && u <= 0xd7a3) || (u >= 0x3131 && u <= 0x318e)) h++;
+    else if (u >= 0x4e00 && u <= 0x9fff) c++;
+    else if (/[a-z]/i.test(ch)) l++;
+  }
+  const tot = h + c + l;
+  if (!tot) return 0;
   return (lang === 'ko' ? h : lang === 'zh' ? c : l) / tot;
+}
+
+function validTr(out, tgt, src) {
+  if (!out || !String(out).trim()) return false;
+  if (out.length > src.length * 4 + 80) return false;
+  if (/Previous sentences|번역:|Translation:/i.test(out)) return false;
+  if (tgt === 'ko') {
+    if (/[\u4e00-\u9fff]/.test(out)) return false;
+    const sw = new Set(String(src || '').toLowerCase().split(/[^a-z&]+/).filter(Boolean));
+    const extraWords = out.toLowerCase().split(/[^a-z&]+/).filter(w => w.length > 2 && !sw.has(w));
+    if (extraWords.length > 2) return false;
+  }
+  return shareOf(out, tgt) >= (tgt === 'en' ? 0.5 : 0.25);
 }
 
 const trCache = new Map();
 const withTimeout = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(null), ms))]);
+
 async function chromeTranslator(src, tgt) {
+  if (!src || !tgt || src === tgt) return null;
   if (!('Translator' in self)) return null;
-  const k = src + '>' + tgt;
+  const k = `${src}>${tgt}`;
   if (trCache.has(k)) return trCache.get(k);
   try {
-    const a = await withTimeout(self.Translator.availability({ sourceLanguage: src, targetLanguage: tgt }), 4000);
-    if (!a || a === 'unavailable') { trCache.set(k, null); return null; }
-    // 언어팩 내려받기가 필요하면 사용자가 버튼을 누른 직후에만 만들 수 있음 → 실패해도 다음에 다시 시도(저장 안 함)
-    const t = await self.Translator.create({ sourceLanguage: src, targetLanguage: tgt });
-    trCache.set(k, t); return t;
-  } catch { return null; }
+    const avail = await withTimeout(self.Translator.availability({ sourceLanguage: src, targetLanguage: tgt }), 4000);
+    if (!avail || avail === 'unavailable') {
+      trCache.set(k, null);
+      return null;
+    }
+    const translator = await withTimeout(self.Translator.create({ sourceLanguage: src, targetLanguage: tgt }), 15000);
+    if (!translator) return null;
+    trCache.set(k, translator);
+    return translator;
+  } catch {
+    return null;
+  }
 }
-/** 데스크톱 Chrome처럼 내장 번역이 실제로 되는지(한↔영 기준). 안드로이드 Chrome은 없음 */
+
 async function chromeTranslatorUsable() {
   if (!('Translator' in self)) return false;
-  try { const a = await withTimeout(self.Translator.availability({ sourceLanguage: 'en', targetLanguage: 'ko' }), 3000); return !!a && a !== 'unavailable'; } catch { return false; }
+  try {
+    const a = await withTimeout(self.Translator.availability({ sourceLanguage: 'en', targetLanguage: 'ko' }), 3000);
+    return !!a && a !== 'unavailable';
+  } catch {
+    return false;
+  }
 }
 
 function prompt(text, src, tgt, ctx) {
-  const c = ctx.filter(Boolean).slice(-2);
+  const c = (ctx || []).filter(Boolean).slice(-2);
   return 'You are a professional simultaneous interpreter for business and engineering meetings. ' +
     (c.length ? 'Previous sentences (context only, do not translate):\n' + c.map(x => '- ' + x).join('\n') + '\n' : '') +
-    `Translate the following ${LANG_NAME[src]} sentence into natural, polite ${LANG_NAME[tgt]}. Keep numbers, units and codes unchanged. Output only the translation.\n\n${text}`;
+    `Translate the following ${LANG_NAME[src] || src} sentence into natural, polite ${LANG_NAME[tgt] || tgt}. Keep numbers, units and codes unchanged. Output only the translation.\n\n${text}`;
 }
-const tidy = s => s.split('\n').map(x => x.trim()).filter(Boolean).join(' ').replace(/^(번역|Translation)\s*[:：]\s*/i, '').replace(/^["“”]+|["“”]+$/g, '').trim();
+
+const tidy = s => String(s || '')
+  .split('\n')
+  .map(x => x.trim())
+  .filter(Boolean)
+  .join(' ')
+  .replace(/^(번역|Translation)\s*[:：]\s*/i, '')
+  .replace(/^["“”'`]+|["“”'`]+$/g, '')
+  .trim();
 
 async function llmTranslate(llm, text, src, tgt, ctx = []) {
+  const cleanSrc = String(text || '').trim();
+  if (!cleanSrc) throw new Error('번역할 원문이 비어 있습니다');
+  if (src === tgt) return cleanSrc;
+
   const sys = 'Output only the translation.';
-  const max = Math.min(400, Math.max(96, text.length * 3 + 64));
-  let out = tidy(await llm.chat(sys, prompt(text, src, tgt, ctx), max));
-  if (validTr(out, tgt, text)) return out;
-  if (ctx.length) { const o2 = tidy(await llm.chat(sys, prompt(text, src, tgt, []), max)); if (validTr(o2, tgt, text)) return o2; out = o2 || out; }
-  // 검사를 통과 못 해도 한자 섞임이 아니면 결과를 보여 줌(아무것도 안 보이는 것보다 나음)
-  if (out && !(tgt === 'ko' && /[\u4e00-\u9fff]/.test(out))) return { text: out, unsure: true };
-  throw new Error('번역 결과 검증 실패: ' + out.slice(0, 80));
+  const max = Math.min(400, Math.max(96, cleanSrc.length * 3 + 64));
+
+  let out = tidy(await llm.chat(sys, prompt(cleanSrc, src, tgt, ctx), max));
+  if (validTr(out, tgt, cleanSrc)) return out;
+
+  if (ctx?.length) {
+    const o2 = tidy(await llm.chat(sys, prompt(cleanSrc, src, tgt, []), max));
+    if (validTr(o2, tgt, cleanSrc)) return o2;
+    if (o2) out = o2;
+  }
+
+  if (out && !(tgt === 'ko' && /[\u4e00-\u9fff]/.test(out))) {
+    return { text: out, unsure: true };
+  }
+  throw new Error('번역 결과 검증 실패: ' + (out || '').slice(0, 80));
 }
 
 // ===== minutes.js =====
@@ -721,7 +760,7 @@ function wrapMinutes(sess, body, how, names) {
 
 
 
-let chromeTr = false;   // 이 브라우저에서 Chrome 내장 번역을 실제로 쓸 수 있는지(데스크톱 Chrome)
+let chromeTr = false;
 const hasChromeTranslator = () => chromeTr;
 
 const $ = id => document.getElementById(id);
@@ -729,16 +768,18 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const SPK = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 // ───────── 설정 ─────────
-const DEF = { koTarget: 'en', xxTarget: 'ko', recog: 'auto', llm: 'large', screen: 'awake', bitrate: 64000, format: 'webm',
-  autoMinutes: true, liveSum: true, noticeSeen: false, names: {} };
+const DEF = {
+  koTarget: 'en', xxTarget: 'ko', recog: 'auto', llm: 'large', screen: 'awake',
+  bitrate: 64000, format: 'webm', autoMinutes: true, liveSum: true, noticeSeen: false, names: {}
+};
 const cfg = (() => { try { return { ...DEF, ...JSON.parse(localStorage.getItem('corban-cfg') || '{}') }; } catch { return { ...DEF }; } })();
 const saveCfg = () => { try { localStorage.setItem('corban-cfg', JSON.stringify(cfg)); } catch {} };
 const targetFor = l => l === 'ko' ? cfg.koTarget : (cfg.xxTarget === l ? 'ko' : cfg.xxTarget);
 
 // ───────── 상태 ─────────
-let sess = null;          // 현재 화면의 세션
+let sess = null;
 let recording = false, paused = false;
-let acc = 0, runStart = 0;   // 세션 타임라인(일시정지 제외, 초)
+let acc = 0, runStart = 0;
 let rec = null, speech = null, wake = null, hiddenAt = 0, lastChunkBeforeHide = 0;
 let curLang = 'ko', curSpk = null, nextId = 1, recogMode = 'server';
 const llm = new Llm(); let llmBusy = false, llmState = 'off', llmMsg = '';
@@ -746,9 +787,15 @@ let minutes = null, minutesRunning = false;
 const cards = new Map();
 let liveCard = null, saveTimer = null, autosaveTimer = null;
 
-const clock = () => acc + (recording && !paused ? (Date.now() - runStart) / 1000 : 0);   // 벽시계 기준(기기 절전 중에도 진행)
+const clock = () => acc + (recording && !paused ? (Date.now() - runStart) / 1000 : 0);
 
-function toast(m, ms = 3500) { const t = $('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), ms); }
+function toast(m, ms = 3500) {
+  const t = $('toast');
+  t.textContent = m;
+  t.classList.add('on');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => t.classList.remove('on'), ms);
+}
 
 // ───────── 상태 칩 ─────────
 function modelCard() {
@@ -756,7 +803,9 @@ function modelCard() {
   $('modelCard').hidden = !show;
   if (!show) return;
   const loading = llmState === 'loading';
-  $('mcText').textContent = loading ? `번역 모델 준비 중… ${llmMsg} (처음 한 번만, 받는 동안 화면을 켜 두세요)` : '번역하려면 번역 모델을 한 번 받아야 합니다. 받은 뒤에는 인터넷 없이 동작합니다(Wi-Fi 권장).';
+  $('mcText').textContent = loading
+    ? `번역 모델 준비 중… ${llmMsg} (처음 한 번만, 받는 동안 화면을 켜 두세요)`
+    : '번역하려면 번역 모델을 한 번 받아야 합니다. 받은 뒤에는 인터넷 없이 동작합니다(Wi-Fi 권장).';
   $('mcBtns').hidden = loading;
   $('mcBar').style.width = loading ? (parseFloat(llmMsg) || 0) + '%' : '0';
 }
@@ -770,8 +819,12 @@ async function chips() {
   if (!speechSupported) c.push(['bad', '음성 인식 미지원 브라우저(녹음만)']);
   else c.push([recogMode === 'local' ? 'ok' : 'warn', recogMode === 'local' ? '인식: 기기 안' : '인식: Google 서버']);
   const m = llmState === 'ready' ? 'Qwen3' : llmState === 'loading' ? `모델 준비 ${llmMsg}` : llmState === 'need' ? '모델 받기 필요' : llmState === 'nogpu' ? 'GPU 없음' : '꺼짐';
-  if (hasChromeTranslator()) { c.push(['ok', '번역: Chrome 내장']); c.push([llmState === 'ready' ? 'ok' : 'warn', '회의록: ' + (llmState === 'ready' ? m : m + '(추출식)')]); }
-  else c.push([llmState === 'ready' ? 'ok' : 'warn', '번역·회의록: ' + m]);
+  if (hasChromeTranslator()) {
+    c.push(['ok', '번역: Chrome 내장']);
+    c.push([llmState === 'ready' ? 'ok' : 'warn', '회의록: ' + (llmState === 'ready' ? m : m + '(추출식)')]);
+  } else {
+    c.push([llmState === 'ready' ? 'ok' : 'warn', '번역·회의록: ' + m]);
+  }
   if (cfg.screen === 'awake') c.push([wake ? 'ok' : (recording ? 'bad' : ''), wake ? '화면 켜짐 유지 중' : ('wakeLock' in navigator ? '화면 켜짐 유지(녹음 시)' : '화면 켜짐 유지 미지원')]);
   else c.push(['warn', '화면 꺼짐 허용(인식 끊김 주의)']);
   $('chips').innerHTML = c.map(([k, t]) => `<span class="chip ${k}">${esc(t)}</span>`).join('');
@@ -789,10 +842,8 @@ async function releaseWake() { try { await wake?.release(); } catch {} wake = nu
 document.addEventListener('visibilitychange', async () => {
   if (!recording) return;
   if (document.hidden) { hiddenAt = Date.now(); lastChunkBeforeHide = rec?.lastChunkAt || 0; scheduleSave(0); return; }
-  // 돌아옴: 꺼져 있던 시간 기록 + 인식·화면 켜짐 다시 시작
   const gapSec = (Date.now() - hiddenAt) / 1000;
   await acquireWake();
-  // 녹음 조각은 10초마다 저장 → 12초 넘게 꺼져 있었는데 새 조각이 없으면 녹음이 멈췄던 것
   const recordedOn = !!rec && rec.active && (gapSec < 12 || rec.lastChunkAt > lastChunkBeforeHide);
   if (!rec?.active) await reopenMic('화면이 꺼진 동안 마이크가 닫혔습니다');
   if (gapSec >= 3 && !paused) {
@@ -812,32 +863,47 @@ $('dim').addEventListener('click', () => { const n = Date.now(); if (n - dimTap 
 // ───────── 렌더링 ─────────
 const metaOf = u => {
   const names = sess?.names || cfg.names;
-  const parts = [ts(u.start), u.spk ? `<span class="spk">${esc(names[u.spk] || '화자 ' + u.spk)}</span>` : '', `${LANG_KO[u.lang]}→${LANG_KO[u.target]}`];
+  const parts = [ts(u.start), u.spk ? `<span class="spk">${esc(names[u.spk] || '화자 ' + u.spk)}</span>` : '', `${LANG_KO[u.lang] || u.lang}→${LANG_KO[u.target] || u.target}`];
   if (u.trBy && u.trBy !== '-') parts.push(esc(u.trBy));
   if (u.edited) parts.push('수정됨');
   return parts.filter(Boolean).join(' · ');
 };
 function trHtml(u) {
-  if (u.tr) return `<div class="t">${esc(u.tr)}</div>`;
-  const m = { wait: llm.ready || chromeTr ? '번역 대기…' : llmState === 'loading' ? '번역 모델 준비 중…' : '번역 대기 — 설정에서 번역 모델을 받으면 번역됩니다',
-    busy: '번역 중…', fail: '번역 실패 — 눌러서 다시 번역', none: '' }[u.trState] ?? '';
+  if (u.tr && String(u.tr).trim()) return `<div class="t">${esc(u.tr)}</div>`;
+  const m = {
+    wait: (llm.ready || chromeTr) ? '번역 대기…' : (llmState === 'loading' ? '번역 모델 준비 중…' : '번역 대기 — 모델 준비 후 자동 번역됩니다'),
+    busy: '번역 중…',
+    fail: '번역 실패 — 눌러서 다시 번역',
+    none: '번역 없음 — 눌러서 번역 시도'
+  }[u.trState] ?? '';
   return m ? `<div class="t wait">${m}</div>${u.trState === 'fail' && u.trErr ? `<div class="small">원인: ${esc(u.trErr)}</div>` : ''}` : '';
 }
 function cardHtml(u) { return `<div class="m">${metaOf(u)}</div><div class="o">${esc(u.text)}</div>${trHtml(u)}`; }
 function renderItem(u) {
   $('empty')?.remove();
   let el = cards.get(u.id);
-  if (!el) { el = document.createElement('div'); el.className = 'u'; el.onclick = () => itemSheet(u.id); cards.set(u.id, el); $('feed').insertBefore(el, liveCard); }
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'u';
+    el.onclick = () => itemSheet(u.id);
+    cards.set(u.id, el);
+    $('feed').insertBefore(el, liveCard);
+  }
   el.innerHTML = cardHtml(u);
 }
 function renderGap(g) {
-  const d = document.createElement('div'); d.className = 'gap';
+  const d = document.createElement('div');
+  d.className = 'gap';
   d.textContent = `⏸ ${ts(g.start)}~${ts(g.end)} 화면 꺼짐/중단 — 인식 없음${g.recorded === false ? ', 녹음도 멈췄을 수 있음' : ''}`;
   $('feed').insertBefore(d, liveCard);
 }
 function renderAll() {
-  $('feed').innerHTML = ''; cards.clear(); liveCard = null;
-  if (!sess || !sess.items.length) $('feed').innerHTML = '<div class="empty" id="empty">● 시작을 누르면 녹음과 인식이 함께 시작됩니다.<br>말하는 언어 버튼(한·영·中)을 눌러 바꿀 수 있어요.</div>';
+  $('feed').innerHTML = '';
+  cards.clear();
+  liveCard = null;
+  if (!sess || !sess.items.length) {
+    $('feed').innerHTML = '<div class="empty" id="empty">● 시작을 누르면 녹음과 인식이 함께 시작됩니다.<br>말하는 언어 버튼(한·영·中)을 눌러 바꿀 수 있어요.</div>';
+  }
   const ev = [...(sess?.items || []).map(u => ['u', u.start, u]), ...(sess?.gaps || []).map(g => ['g', g.start, g])].sort((a, b) => a[1] - b[1]);
   ev.forEach(([k, , x]) => k === 'u' ? renderItem(x) : renderGap(x));
   $('sumText').textContent = (sess?.summary || []).map(x => '• ' + x).join('\n');
@@ -848,8 +914,13 @@ $('feed').addEventListener('scroll', () => { const f = $('feed'); follow = f.scr
 const scrollEnd = () => { if (follow) $('feed').scrollTop = $('feed').scrollHeight; };
 function setLive(text) {
   if (!text) { liveCard?.remove(); liveCard = null; return; }
-  if (!liveCard) { liveCard = document.createElement('div'); liveCard.className = 'u live'; $('feed').appendChild(liveCard); $('empty')?.remove(); }
-  liveCard.innerHTML = `<div class="m">${ts(clock())} · ${LANG_KO[curLang]} 듣는 중…</div><div class="o">${esc(text)}</div>`;
+  if (!liveCard) {
+    liveCard = document.createElement('div');
+    liveCard.className = 'u live';
+    $('feed').appendChild(liveCard);
+    $('empty')?.remove();
+  }
+  liveCard.innerHTML = `<div class="m">${ts(clock())} · ${LANG_KO[curLang] || curLang} 듣는 중…</div><div class="o">${esc(text)}</div>`;
   scrollEnd();
 }
 function renderSpk() {
@@ -866,96 +937,243 @@ document.querySelector('.seg').onclick = e => {
   if (recording) checkLocal(curLang);
 };
 setInterval(() => {
-  const t = ts(clock()); $('clock').textContent = t; $('dimClock').textContent = t;
+  const t = ts(clock());
+  $('clock').textContent = t;
+  $('dimClock').textContent = t;
   $('clock').classList.toggle('rec', recording && !paused);
 }, 500);
 
 // ───────── 저장 ─────────
-function scheduleSave(ms = 1500) { clearTimeout(saveTimer); saveTimer = setTimeout(() => sess && db.putSession(snapshot()).catch(e => toast('저장 실패: ' + e.message)), ms); }
+function scheduleSave(ms = 1500) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => sess && db.putSession(snapshot()).catch(e => toast('저장 실패: ' + e.message)), ms);
+}
 function snapshot() { sess.durationSec = clock(); sess.mstate = minutes?.state(); return sess; }
 
 // ───────── LLM 준비 ─────────
 async function prepareLlm(ask, confirmed = false) {
   if (cfg.llm === 'off') { llmState = 'off'; chips(); return; }
   if (llm.ready || llmState === 'loading') return;
-  const g = await gpuInfo(); if (!g.ok) { llmState = 'nogpu'; chips(); sess?.items.forEach(u => { if (u.trState === 'wait') { u.trState = 'none'; renderItem(u); } }); return; }
+  const g = await gpuInfo();
+  if (!g.ok) {
+    llmState = 'nogpu';
+    chips();
+    sess?.items.forEach(u => { if (u.trState === 'wait' && !u.tr) { u.trState = 'none'; renderItem(u); } });
+    return;
+  }
   const cached = await llm.cached(cfg.llm);
-  if (!cached && !ask) { llmState = 'need'; chips(); return; }
-  if (!cached && ask && !confirmed && !(await confirmSheet('번역·회의록 모델 받기',
-    `${MODEL_CHOICES[cfg.llm].label}을(를) 처음 한 번 받습니다. Wi-Fi에서 받는 것을 권장합니다. 받은 뒤에는 인터넷 없이 동작합니다.`, '받기', '나중에(번역 없이)'))) { llmState = 'need'; chips(); return; }
-  llmState = 'loading'; llmMsg = ''; chips();
+  if (!cached && !ask) {
+    llmState = 'need';
+    chips();
+    sess?.items.forEach(u => { if (u.trState === 'none' && !u.tr) { u.trState = 'wait'; renderItem(u); } });
+    return;
+  }
+  if (!cached && ask && !confirmed && !(await confirmSheet(
+    '번역·회의록 모델 받기',
+    `${MODEL_CHOICES[cfg.llm].label}을(를) 처음 한 번 받습니다. Wi-Fi에서 받는 것을 권장합니다. 받은 뒤에는 인터넷 없이 동작합니다.`,
+    '받기',
+    '나중에(번역 없이)'
+  ))) {
+    llmState = 'need';
+    chips();
+    return;
+  }
+  llmState = 'loading';
+  llmMsg = '';
+  chips();
   try {
-    await llm.load(cfg.llm, (p, txt) => { const mb = /(\d+)\s*MB fetched/i.exec(txt || ''); llmMsg = `${Math.round(p * 100)}%` + (mb ? ` · ${mb[1]}MB 받음` : ''); chips(); if (!recording) toast('모델 준비 중 ' + llmMsg + ' ' + (txt || '').slice(0, 40), 2500); });
-    llmState = 'ready'; chips(); toast('번역·회의록 모델 준비 완료'); pump();
-  } catch (e) { llmState = 'need'; llmMsg = ''; chips(); $('mcText').textContent = '모델 준비 실패: ' + e.message + ' — 다시 받기를 눌러 주세요'; toast('모델 준비 실패: ' + e.message, 8000); }
+    await llm.load(cfg.llm, (p, txt) => {
+      const mb = /(\d+)\s*MB fetched/i.exec(txt || '');
+      llmMsg = `${Math.round(p * 100)}%` + (mb ? ` · ${mb[1]}MB 받음` : '');
+      chips();
+      if (!recording) toast('모델 준비 중 ' + llmMsg + ' ' + (txt || '').slice(0, 40), 2500);
+    });
+    llmState = 'ready';
+    chips();
+    toast('번역·회의록 모델 준비 완료');
+    pump();
+  } catch (e) {
+    llmState = 'need';
+    llmMsg = '';
+    chips();
+    $('mcText').textContent = '모델 준비 실패: ' + e.message + ' — 다시 받기를 눌러 주세요';
+    toast('모델 준비 실패: ' + e.message, 8000);
+  }
 }
 
 // ───────── 번역·실시간 요약 스케줄러 (한 번에 하나, 최신 문장 우선) ─────────
-function contextOf(u) { const i = sess.items.indexOf(u); return sess.items.slice(Math.max(0, i - 2), i).filter(x => x.lang === u.lang).map(x => x.text); }
-async function translateNow(u) {
-  if (!chromeTr) return false;
-  const ct = await Promise.race([chromeTranslator(u.lang, u.target), new Promise(r => setTimeout(() => r(null), 20000))]);
-  if (ct) { try { u.tr = await ct.translate(u.text); u.trBy = 'Chrome'; u.trState = 'done'; } catch { u.trState = 'fail'; } renderItem(u); scheduleSave(); return true; }
-  return false;
+function contextOf(u) {
+  const i = sess.items.indexOf(u);
+  return sess.items.slice(Math.max(0, i - 2), i).filter(x => x.lang === u.lang).map(x => x.text);
 }
+
+async function translateNow(u) {
+  if (!u?.text?.trim()) return false;
+  if (u.lang === u.target) {
+    u.tr = u.text;
+    u.trBy = '원문동일';
+    u.trState = 'done';
+    u.trErr = '';
+    renderItem(u);
+    scrollEnd();
+    scheduleSave();
+    return true;
+  }
+  if (!chromeTr) return false;
+  try {
+    const ct = await chromeTranslator(u.lang, u.target);
+    if (!ct) return false;
+    const res = await ct.translate(u.text);
+    const cleaned = String(res || '').trim();
+    if (!cleaned) return false;
+    u.tr = cleaned;
+    u.trBy = 'Chrome';
+    u.trState = 'done';
+    u.trErr = '';
+    renderItem(u);
+    scrollEnd();
+    scheduleSave();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readyPrefix() {
-  const out = []; const now = Date.now();
-  for (const u of sess.items) { if (u.trState === 'busy' || (u.trState === 'wait' && now - u.created < 60000)) break; out.push(u); }
+  const out = [];
+  const now = Date.now();
+  for (const u of sess.items) {
+    if (u.trState === 'busy' || (u.trState === 'wait' && now - u.created < 60000)) break;
+    out.push(u);
+  }
   return out;
 }
+
 async function pump() {
   if (llmBusy || !llm.ready || !sess || minutesRunning) return;
   if (minutes && !minutes.llm) minutes.llm = llm;
   const waiting = sess.items.filter(u => u.trState === 'wait');
   const now = Date.now();
-  llmBusy = true; let did = false;
+  llmBusy = true;
+  let did = false;
   try {
-    // 1) 방금 말한 문장 번역(최신 우선) → 2) 실시간 요약 1청크 → 3) 밀린 번역
     const live = recording ? waiting.filter(u => now - u.created < 30000).pop() : null;
-    if (live) { await trJob(live); did = true; }
-    else {
+    if (live) {
+      await trJob(live);
+      did = true;
+    } else {
       if (recording && cfg.liveSum && minutes?.llm) {
         const first = await minutes.feed(readyPrefix(), sess.names).catch(() => null);
-        if (first) { sess.summary.push(first); $('sumText').textContent += (sess.summary.length > 1 ? '\n' : '') + '• ' + first; scheduleSave(); did = true; }
+        if (first) {
+          sess.summary.push(first);
+          $('sumText').textContent += (sess.summary.length > 1 ? '\n' : '') + '• ' + first;
+          scheduleSave();
+          did = true;
+        }
       }
-      if (!did && waiting.length) { await trJob(recording ? waiting[waiting.length - 1] : waiting[0]); did = true; }
+      if (!did && waiting.length) {
+        await trJob(recording ? waiting[waiting.length - 1] : waiting[0]);
+        did = true;
+      }
     }
-  } finally { llmBusy = false; }
+  } finally {
+    llmBusy = false;
+  }
   if (did) setTimeout(pump, 0);
 }
+
 async function trJob(u) {
-  u.trState = 'busy'; renderItem(u);
-  try { const r = await llmTranslate(llm, u.text, u.lang, u.target, contextOf(u));
-    u.tr = typeof r === 'string' ? r : r.text; u.trBy = typeof r === 'string' ? 'Qwen3' : 'Qwen3 · 확인 필요'; u.trState = 'done'; u.trErr = ''; }
-  catch (e) { u.trState = 'fail'; u.trErr = String(e?.message || e).slice(0, 140); }
-  renderItem(u); scheduleSave();
+  u.trState = 'busy';
+  u.trErr = '';
+  renderItem(u);
+  try {
+    const r = await llmTranslate(llm, u.text, u.lang, u.target, contextOf(u));
+    const textOut = typeof r === 'string' ? r : r?.text;
+    if (!textOut || !String(textOut).trim()) {
+      throw new Error('빈 번역 결과');
+    }
+    u.tr = String(textOut).trim();
+    u.trBy = typeof r === 'string' ? 'Qwen3' : 'Qwen3 · 확인 필요';
+    u.trState = 'done';
+    u.trErr = '';
+  } catch (e) {
+    u.trState = 'fail';
+    u.trErr = String(e?.message || e).slice(0, 140);
+  }
+  renderItem(u);
+  scrollEnd();
+  scheduleSave();
 }
+
 setInterval(pump, 3000);
-// Chrome 내장 번역: 언어팩이 늦게 준비된 경우 밀린 문장을 다시 시도
 setInterval(async () => {
   if (!chromeTr || !sess) return;
-  for (const u of sess.items.filter(x => x.trState === 'wait').slice(-5)) { if (!(await translateNow(u))) break; }
+  for (const u of sess.items.filter(x => x.trState === 'wait').slice(-5)) {
+    if (!(await translateNow(u))) break;
+  }
 }, 4000);
 
 // ───────── 인식 결과 ─────────
 function onFinal({ text, start, end, lang }) {
   if (!sess) return;
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return;
   const tgt = targetFor(lang);
-  const u = { id: nextId++, start, end, lang, target: tgt, text, tr: '', trBy: '', trState: 'wait', spk: curSpk, edited: false, created: Date.now() };
-  sess.items.push(u); setLive(''); renderItem(u); scrollEnd(); $('dimLast').textContent = text;
-  translateNow(u).then(done => { if (!done) { if (!llm.ready && (llmState === 'off' || llmState === 'nogpu')) u.trState = 'none'; renderItem(u); pump(); } });
+  const u = {
+    id: nextId++,
+    start,
+    end,
+    lang,
+    target: tgt,
+    text: cleanText,
+    tr: '',
+    trBy: '',
+    trState: 'wait',
+    trErr: '',
+    spk: curSpk,
+    edited: false,
+    created: Date.now()
+  };
+  sess.items.push(u);
+  setLive('');
+  renderItem(u);
+  scrollEnd();
+  $('dimLast').textContent = cleanText;
+
+  translateNow(u).then(done => {
+    if (done) return;
+    if (llm.ready) {
+      pump();
+    } else if (llmState === 'off' || llmState === 'nogpu') {
+      u.trState = 'none';
+      renderItem(u);
+    } else {
+      u.trState = 'wait';
+      renderItem(u);
+      prepareLlm(false);
+    }
+  });
   scheduleSave();
 }
+
 function onSpeechState(st, d) {
   if (st === 'listening') { recogMode = d; chips(); }
   else if (st === 'denied') toast('마이크/음성 인식 권한이 거부되었습니다', 6000);
   else if (st === 'network') toast('음성 인식 서버에 연결할 수 없습니다 — 인터넷 확인 또는 설정에서 기기 안 인식 언어팩 받기', 6000);
   else if (st === 'local-missing') {
-    if (cfg.recog === 'local') { speech?.stop(); toast(`기기 안 인식 언어팩(${LANG_KO[d]})이 없어 인식을 멈춥니다(녹음은 계속) — 설정에서 언어팩 받기`, 7000); }
-    else { toast(`기기 안 인식 언어팩(${LANG_KO[d]})이 없어 서버 인식으로 전환합니다`); if (speech) speech.local = false; recogMode = 'server'; chips(); }
-  }
-  else if (st === 'mic-busy') {   // 한두 번은 일시적일 수 있어 30초 안에 3번 이상일 때만 안내
-    const now = Date.now(); capErrs = capErrs.filter(t => now - t < 30000); capErrs.push(now);
+    if (cfg.recog === 'local') {
+      speech?.stop();
+      toast(`기기 안 인식 언어팩(${LANG_KO[d] || d})이 없어 인식을 멈춥니다(녹음은 계속) — 설정에서 언어팩 받기`, 7000);
+    } else {
+      toast(`기기 안 인식 언어팩(${LANG_KO[d] || d})이 없어 서버 인식으로 전환합니다`);
+      if (speech) speech.local = false;
+      recogMode = 'server';
+      chips();
+    }
+  } else if (st === 'mic-busy') {
+    const now = Date.now();
+    capErrs = capErrs.filter(t => now - t < 30000);
+    capErrs.push(now);
     if (capErrs.length >= 3) micConflict('recog');
   }
 }
@@ -964,14 +1182,15 @@ async function checkLocal(lang) {
   if (cfg.recog === 'server') return false;
   const s = await localStatus(lang);
   if (s === 'available') return true;
-  if (cfg.recog === 'local') toast(`기기 안 인식(${LANG_KO[lang]}) 언어팩이 필요합니다 — 설정에서 받기`, 5000);
+  if (cfg.recog === 'local') toast(`기기 안 인식(${LANG_KO[lang] || lang}) 언어팩이 필요합니다 — 설정에서 받기`, 5000);
   return false;
 }
 
 // ───────── 마이크 동시 사용 점검 ─────────
 let conflictShown = false, capErrs = [];
 function micConflict(kind) {
-  if (conflictShown) return; conflictShown = true;
+  if (conflictShown) return;
+  conflictShown = true;
   const msg = kind === 'recog'
     ? '음성 인식이 마이크 소리를 받지 못하고 있습니다. 녹음이 마이크를 차지했기 때문일 수 있습니다(일부 휴대폰은 둘을 동시에 못 함).'
     : '녹음 파일에 소리가 들어오지 않습니다(음성 인식이 마이크를 차지). 이 휴대폰에서는 녹음과 인식을 동시에 못 할 수 있습니다.';
@@ -989,17 +1208,23 @@ function micHelp(e) {
   let why, fix;
   if (n === 'NotAllowedError' || n === 'SecurityError') {
     why = '브라우저나 운영체제가 마이크 사용을 막았습니다.';
-    fix = ['주소창 왼쪽 아이콘(ⓘ 또는 자물쇠)을 눌러 <b>마이크 → 허용</b>으로 바꾸고 새로고침하세요.',
+    fix = [
+      '주소창 왼쪽 아이콘(ⓘ 또는 자물쇠)을 눌러 <b>마이크 → 허용</b>으로 바꾸고 새로고침하세요.',
       win ? 'Windows <b>설정 → 개인 정보 및 보안 → 마이크</b>에서 "마이크 액세스"와 "데스크톱 앱이 마이크에 액세스하도록 허용"을 켜세요.' : '',
-      mobile ? '휴대폰 <b>설정 → 애플리케이션 → Chrome → 권한 → 마이크</b>를 허용하세요.' : ''];
+      mobile ? '휴대폰 <b>설정 → 애플리케이션 → Chrome → 권한 → 마이크</b>를 허용하세요.' : ''
+    ];
   } else if (n === 'NotFoundError' || n === 'OverconstrainedError') {
     why = '연결된 마이크를 찾지 못했습니다.';
-    fix = ['데스크톱 PC는 마이크가 없는 경우가 많습니다. 헤드셋·USB 마이크를 연결하세요.',
-      win ? 'Windows <b>설정 → 시스템 → 소리 → 입력</b>에 마이크가 보이는지 확인하세요.' : ''];
+    fix = [
+      '데스크톱 PC는 마이크가 없는 경우가 많습니다. 헤드셋·USB 마이크를 연결하세요.',
+      win ? 'Windows <b>설정 → 시스템 → 소리 → 입력</b>에 마이크가 보이는지 확인하세요.' : ''
+    ];
   } else if (n === 'NotReadableError' || n === 'AbortError') {
     why = '마이크가 있지만 열 수 없습니다(다른 프로그램이 쓰는 중이거나 드라이버 문제).';
-    fix = ['카카오톡·Zoom·Teams 등 마이크를 쓰는 프로그램의 통화/녹음을 끄고 다시 시도하세요.',
-      win ? 'Windows <b>설정 → 개인 정보 및 보안 → 마이크</b>에서 데스크톱 앱 접근이 켜져 있는지 확인하세요.' : ''];
+    fix = [
+      '카카오톡·Zoom·Teams 등 마이크를 쓰는 프로그램의 통화/녹음을 끄고 다시 시도하세요.',
+      win ? 'Windows <b>설정 → 개인 정보 및 보안 → 마이크</b>에서 데스크톱 앱 접근이 켜져 있는지 확인하세요.' : ''
+    ];
   } else {
     why = '이 방식으로 연 페이지에서는 마이크를 쓸 수 없습니다.';
     fix = ['파일을 <b>Chrome</b>(또는 Edge)으로 직접 여세요. Google Drive·카카오톡 미리보기 안에서 열면 마이크가 막힙니다.'];
@@ -1021,20 +1246,22 @@ async function reopenMic(why) {
 
 async function start() {
   if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) { toast('이 브라우저는 녹음을 지원하지 않습니다', 6000); return; }
-  $('notice').hidden = false; $('notice').classList.add('slim');   // 녹음 중엔 한 줄 안내
+  $('notice').hidden = false; $('notice').classList.add('slim');
   askPersist();
   const id = 's' + Date.now();
   sess = { id, startMs: Date.now(), endMs: 0, status: 'recording', items: [], gaps: [], parts: [], summary: [], minutes: null, names: { ...cfg.names }, durationSec: 0 };
   nextId = 1; minutes = null; conflictShown = false; capErrs = []; $('after').hidden = true;
   renderAll(); renderSpk();
   acc = 0; runStart = Date.now(); recording = true; paused = false;
-  rec = new Recorder({ sid: id, bitrate: cfg.bitrate, format: cfg.format,
+  rec = new Recorder({
+    sid: id, bitrate: cfg.bitrate, format: cfg.format,
     onLevel: (dbv, silentMs) => {
       $('lvl').style.width = Math.max(0, Math.min(100, (dbv + 70) / 60 * 100)) + '%';
       if (silentMs > 6000 && speech?.running && !conflictShown && recording && !paused) micConflict('rec');
     },
     onIssue: (k) => { if (k === 'ended' && !document.hidden) reopenMic('마이크 연결이 끊겼습니다'); if (k === 'save') toast('녹음 조각 저장 실패 — 저장공간 확인', 6000); },
-    onPartStart: p => { sess.parts.push({ part: p.part, startSec: p.startSec, mime: p.mime }); scheduleSave(); } });
+    onPartStart: p => { sess.parts.push({ part: p.part, startSec: p.startSec, mime: p.mime }); scheduleSave(); }
+  });
   try { await rec.openMic(); rec.startPart(0); }
   catch (e) { recording = false; rec = null; micHelp(e); return; }
   await acquireWake();
@@ -1070,12 +1297,12 @@ async function stop() {
 }
 
 $('btnRec').onclick = () => { if (!recording && chromeTr) primeChromeTr(); return recording ? stop() : start(); };
-function primeChromeTr() {   // 사용자가 누른 직후에 호출해야 언어팩을 받을 수 있음
+function primeChromeTr() {
   [['ko', cfg.koTarget], ['en', 'ko'], ['zh', 'ko']].forEach(([a, b]) => chromeTranslator(a, b));
 }
 $('btnPause').onclick = () => {
   if (!recording) return;
-  if (!paused) acc = clock();          // 멈추기 전에 경과 시간 확정
+  if (!paused) acc = clock();
   paused = !paused;
   if (paused) { rec?.pause(); speech?.stop(); $('btnPause').textContent = '▶ 재개'; toast('일시정지 — 녹음·인식 멈춤'); }
   else {
@@ -1116,7 +1343,7 @@ function showMinutes() {
   });
 }
 
-function mdHtml(md) {   // 회의록용 간단 마크다운(제목·글머리표·굵게)
+function mdHtml(md) {
   return esc(md).split('\n').map(l => {
     const b = x => x.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
     if (/^# /.test(l)) return `<h3 style="margin:4px 0;color:inherit;font-size:18px">${b(l.slice(2))}</h3>`;
@@ -1131,7 +1358,7 @@ function mdHtml(md) {   // 회의록용 간단 마크다운(제목·글머리표
 const stampOf = s => { const d = new Date(s.startMs), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`; };
 function transcriptMd(s) {
   const names = s.names || {};
-  return `# 통역 기록 ${stampOf(s)}\n\n` + s.items.map(u => `- [${ts(u.start)}]${u.spk ? `[${names[u.spk] || '화자 ' + u.spk}]` : ''}[${LANG_KO[u.lang]}]${u.edited ? '[수정됨]' : ''} ${u.text}\n  - → ${u.tr || ''}`).join('\n') +
+  return `# 통역 기록 ${stampOf(s)}\n\n` + s.items.map(u => `- [${ts(u.start)}]${u.spk ? `[${names[u.spk] || '화자 ' + u.spk}]` : ''}[${LANG_KO[u.lang] || u.lang}]${u.edited ? '[수정됨]' : ''} ${u.text}\n  - → ${u.tr || ''}`).join('\n') +
     `\n\n## 실시간 요약\n${(s.summary || []).map(x => '- ' + x).join('\n')}\n`;
 }
 async function audioFiles(s) {
@@ -1172,7 +1399,7 @@ async function partUrl(s, p) {
   const parts = await db.getParts(s.id); const blobs = parts.get(p); if (!blobs) return null;
   const url = URL.createObjectURL(new Blob(blobs, { type: blobs[0].type })); audioUrls.set(k, url); return url;
 }
-function ensureDuration() {   // MediaRecorder webm은 길이 정보가 없어 탐색이 안 됨 → 끝으로 한 번 보내 길이 계산
+function ensureDuration() {
   return new Promise(res => {
     if (isFinite(player.duration) && player.duration > 0) return res();
     const done = () => { player.removeEventListener('durationchange', on); res(); };
@@ -1219,10 +1446,10 @@ function editSheet(u, isTr) {
   });
 }
 async function retranslate(u) {
-  u.tr = ''; u.trState = 'wait'; u.created = Date.now(); renderItem(u);
+  u.tr = ''; u.trState = 'wait'; u.trErr = ''; u.created = Date.now(); renderItem(u);
   if (await translateNow(u)) return;
   if (!llm.ready) await prepareLlm(true);
-  if (!llm.ready) { u.trState = 'none'; renderItem(u); return; }
+  if (!llm.ready) { u.trState = (llmState === 'off' || llmState === 'nogpu') ? 'none' : 'wait'; renderItem(u); return; }
   pump();
 }
 
@@ -1285,7 +1512,7 @@ function importJson() {
 async function settingsSheet() {
   const g = await gpuInfo(); const info = await storageInfo();
   const loc = {}; for (const l of ['ko', 'en', 'zh']) loc[l] = await localStatus(l);
-  const locTxt = Object.entries(loc).map(([l, s]) => `${LANG_KO[l]} ${({ available: '✅', downloadable: '받기 가능', downloading: '받는 중', unavailable: '불가', unsupported: '미지원' })[s] || s}`).join(' · ');
+  const locTxt = Object.entries(loc).map(([l, s]) => `${LANG_KO[l] || l} ${({ available: '✅', downloadable: '받기 가능', downloading: '받는 중', unavailable: '불가', unsupported: '미지원' })[s] || s}`).join(' · ');
   const sel = (k, opts) => `<select id="c_${k}">${opts.map(([v, t]) => `<option value="${v}" ${String(cfg[k]) === String(v) ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const cached = g.ok ? await llm.cached(cfg.llm) : false;
   sheet(`<h2>설정</h2>
@@ -1366,9 +1593,18 @@ function envCheck() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
   envCheck();
 })();
-if (new URLSearchParams(location.search).has('selftest')) window.__t = { onFinal, get llmState() { return llmState; }, get llmId() { return llm.id; },
-  testSession() { sess = { id: 't' + Date.now(), startMs: Date.now(), endMs: 0, status: 'test', items: [], gaps: [], parts: [], summary: [], minutes: null, names: {}, durationSec: 0 }; nextId = 1; renderAll(); return true; }, get sess() { return sess; }, get minutes() { return minutes; },
-  fakeLlm(reply) { llm.engine = { chat: { completions: { create: async b => { await new Promise(r => setTimeout(r, 300)); return { choices: [{ message: { content: reply(b.messages[1].content) } }] }; } } } }; llm.id = 'FAKE-MLC'; llmState = 'ready'; chips(); pump(); } };   // 자체 점검용
+if (new URLSearchParams(location.search).has('selftest')) window.__t = {
+  onFinal, get llmState() { return llmState; }, get llmId() { return llm.id; },
+  testSession() {
+    sess = { id: 't' + Date.now(), startMs: Date.now(), endMs: 0, status: 'test', items: [], gaps: [], parts: [], summary: [], minutes: null, names: {}, durationSec: 0 };
+    nextId = 1; renderAll(); return true;
+  },
+  get sess() { return sess; }, get minutes() { return minutes; },
+  fakeLlm(reply) {
+    llm.engine = { chat: { completions: { create: async b => { await new Promise(r => setTimeout(r, 300)); return { choices: [{ message: { content: reply(b.messages[1].content) } }] }; } } } };
+    llm.id = 'FAKE-MLC'; llmState = 'ready'; chips(); pump();
+  }
+};
 window.addEventListener('beforeunload', e => { if (recording) { scheduleSave(0); e.preventDefault(); e.returnValue = ''; } });
 
 </script>
