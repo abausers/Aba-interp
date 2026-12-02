@@ -118,6 +118,12 @@ dialog::backdrop{background:#0008}
   </div>
 </section>
 
+<section class="notice" id="modelCard" hidden style="background:light-dark(#eaf3ff,#132238);border-color:light-dark(#b9d6ff,#27466e)">
+  <b>번역 모델 받기</b><span id="mcText"></span>
+  <div class="bar"><i id="mcBar"></i></div>
+  <div class="row" id="mcBtns"><button id="mcLarge">Qwen3 1.7B 받기 (약 1GB, 권장)</button><button id="mcSmall">가벼운 모델 (약 0.35GB)</button></div>
+</section>
+
 <main id="feed" aria-live="polite"><div class="empty" id="empty">● 시작을 누르면 녹음과 인식이 함께 시작됩니다.<br>말하는 언어 버튼(한·영·中)을 눌러 바꿀 수 있어요.</div></main>
 
 <section id="after" hidden>
@@ -537,21 +543,23 @@ function validTr(out, tgt, src) {
 }
 
 const trCache = new Map();
+const withTimeout = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(null), ms))]);
 async function chromeTranslator(src, tgt) {
   if (!('Translator' in self)) return null;
   const k = src + '>' + tgt;
   if (trCache.has(k)) return trCache.get(k);
   try {
-    const a = await self.Translator.availability({ sourceLanguage: src, targetLanguage: tgt });
-    if (a === 'unavailable') { trCache.set(k, null); return null; }
+    const a = await withTimeout(self.Translator.availability({ sourceLanguage: src, targetLanguage: tgt }), 4000);
+    if (!a || a === 'unavailable') { trCache.set(k, null); return null; }
+    // 언어팩 내려받기가 필요하면 사용자가 버튼을 누른 직후에만 만들 수 있음 → 실패해도 다음에 다시 시도(저장 안 함)
     const t = await self.Translator.create({ sourceLanguage: src, targetLanguage: tgt });
     trCache.set(k, t); return t;
-  } catch { trCache.set(k, null); return null; }
+  } catch { return null; }
 }
 /** 데스크톱 Chrome처럼 내장 번역이 실제로 되는지(한↔영 기준). 안드로이드 Chrome은 없음 */
 async function chromeTranslatorUsable() {
   if (!('Translator' in self)) return false;
-  try { return (await self.Translator.availability({ sourceLanguage: 'en', targetLanguage: 'ko' })) !== 'unavailable'; } catch { return false; }
+  try { const a = await withTimeout(self.Translator.availability({ sourceLanguage: 'en', targetLanguage: 'ko' }), 3000); return !!a && a !== 'unavailable'; } catch { return false; }
 }
 
 function prompt(text, src, tgt, ctx) {
@@ -734,7 +742,21 @@ const clock = () => acc + (recording && !paused ? (Date.now() - runStart) / 1000
 function toast(m, ms = 3500) { const t = $('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), ms); }
 
 // ───────── 상태 칩 ─────────
+function modelCard() {
+  const show = !chromeTr && (llmState === 'need' || llmState === 'loading');
+  $('modelCard').hidden = !show;
+  if (!show) return;
+  const loading = llmState === 'loading';
+  $('mcText').textContent = loading ? `번역 모델 준비 중… ${llmMsg} (처음 한 번만, 받는 동안 화면을 켜 두세요)` : '번역하려면 번역 모델을 한 번 받아야 합니다. 받은 뒤에는 인터넷 없이 동작합니다(Wi-Fi 권장).';
+  $('mcBtns').hidden = loading;
+  $('mcBar').style.width = loading ? (parseFloat(llmMsg) || 0) + '%' : '0';
+}
+async function getModel(size) { cfg.llm = size; saveCfg(); llmState = 'off'; await prepareLlm(true, true); }
+$('mcLarge').onclick = () => getModel('large');
+$('mcSmall').onclick = () => getModel('small');
+
 async function chips() {
+  modelCard();
   const c = [];
   if (!speechSupported) c.push(['bad', '음성 인식 미지원 브라우저(녹음만)']);
   else c.push([recogMode === 'local' ? 'ok' : 'warn', recogMode === 'local' ? '인식: 기기 안' : '인식: Google 서버']);
@@ -844,13 +866,13 @@ function scheduleSave(ms = 1500) { clearTimeout(saveTimer); saveTimer = setTimeo
 function snapshot() { sess.durationSec = clock(); sess.mstate = minutes?.state(); return sess; }
 
 // ───────── LLM 준비 ─────────
-async function prepareLlm(ask) {
+async function prepareLlm(ask, confirmed = false) {
   if (cfg.llm === 'off') { llmState = 'off'; chips(); return; }
   if (llm.ready || llmState === 'loading') return;
   const g = await gpuInfo(); if (!g.ok) { llmState = 'nogpu'; chips(); sess?.items.forEach(u => { if (u.trState === 'wait') { u.trState = 'none'; renderItem(u); } }); return; }
   const cached = await llm.cached(cfg.llm);
   if (!cached && !ask) { llmState = 'need'; chips(); return; }
-  if (!cached && ask && !(await confirmSheet('번역·회의록 모델 받기',
+  if (!cached && ask && !confirmed && !(await confirmSheet('번역·회의록 모델 받기',
     `${MODEL_CHOICES[cfg.llm].label}을(를) 처음 한 번 받습니다. Wi-Fi에서 받는 것을 권장합니다. 받은 뒤에는 인터넷 없이 동작합니다.`, '받기', '나중에(번역 없이)'))) { llmState = 'need'; chips(); return; }
   llmState = 'loading'; llmMsg = ''; chips();
   try {
@@ -899,6 +921,11 @@ async function trJob(u) {
   renderItem(u); scheduleSave();
 }
 setInterval(pump, 3000);
+// Chrome 내장 번역: 언어팩이 늦게 준비된 경우 밀린 문장을 다시 시도
+setInterval(async () => {
+  if (!chromeTr || !sess) return;
+  for (const u of sess.items.filter(x => x.trState === 'wait').slice(-5)) { if (!(await translateNow(u))) break; }
+}, 4000);
 
 // ───────── 인식 결과 ─────────
 function onFinal({ text, start, end, lang }) {
@@ -1032,7 +1059,10 @@ async function stop() {
   if (cfg.autoMinutes) runMinutes(false);
 }
 
-$('btnRec').onclick = () => recording ? stop() : start();
+$('btnRec').onclick = () => { if (!recording && chromeTr) primeChromeTr(); return recording ? stop() : start(); };
+function primeChromeTr() {   // 사용자가 누른 직후에 호출해야 언어팩을 받을 수 있음
+  [['ko', cfg.koTarget], ['en', 'ko'], ['zh', 'ko']].forEach(([a, b]) => chromeTranslator(a, b));
+}
 $('btnPause').onclick = () => {
   if (!recording) return;
   if (!paused) acc = clock();          // 멈추기 전에 경과 시간 확정
